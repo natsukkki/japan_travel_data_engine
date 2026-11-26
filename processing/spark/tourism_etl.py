@@ -179,10 +179,12 @@ def read_tourism_artifacts(
             year=year,
             month=month,
         )
+
         for row in result:
             row["logical_key"] = artifact["logical_key"]
             row["release_type"] = release_type
             row["object_key"] = object_key
+
         all_rows.extend(result)
 
     return all_rows
@@ -318,7 +320,7 @@ def run_tourism_etl(
             settings=runtime_settings,
             statements=(
                 f'''
-                    INSERT INTO {TOURISM_MONTHLY_TABLE} AS t(
+                    INSERT INTO {TOURISM_MONTHLY_TABLE} AS t (
                         region_id,
                         year,
                         month,
@@ -375,7 +377,7 @@ def run_tourism_etl(
                 f'''
                     TRUNCATE TABLE {STAGING_TOURISM_TABLE}
                 ''',
-            )
+            ),
         )
 
         return {
@@ -386,7 +388,9 @@ def run_tourism_etl(
         spark.stop()
 
 
-def main():
+def main() -> None:
+    """Run the tourism ETL as a standalone Spark job."""
+
     results = run_tourism_etl()
     print(results)
 

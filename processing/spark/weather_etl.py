@@ -512,38 +512,39 @@ def run_weather_etl(
 
         execute_postgres_transaction(
             settings=runtime_settings,
-            statements=('''
-                INSERT INTO dds_schema.dds_weather_daily (
-                    region_id,
-                    weather_date,
-                    temperature_mean,
-                    precipitation_sum,
-                    humidity_mean,
-                    wind_speed_mean,
-                    sunshine_duration_seconds
-                )
-                SELECT 
-                    region_id,
-                    weather_date,
-                    temperature_mean,
-                    precipitation_sum,
-                    humidity_mean,
-                    wind_speed_mean,
-                    sunshine_duration_seconds
-                FROM dds_schema.dds_staging_weather_daily
+            statements=(
+                f'''
+                    INSERT INTO {WEATHER_TABLE} (
+                        region_id,
+                        weather_date,
+                        temperature_mean,
+                        precipitation_sum,
+                        humidity_mean,
+                        wind_speed_mean,
+                        sunshine_duration_seconds
+                    )
+                    SELECT
+                        region_id,
+                        weather_date,
+                        temperature_mean,
+                        precipitation_sum,
+                        humidity_mean,
+                        wind_speed_mean,
+                        sunshine_duration_seconds
+                    FROM {WEATHER_STAGING_TABLE}
                 ''',
-                '''
-                INSERT INTO dds_schema.dds_weather_processed_files (
-                    object_key, 
-                    processed_at
-                )
-                SELECT DISTINCT 
-                    object_key,
-                    CURRENT_TIMESTAMP
-                FROM dds_schema.dds_staging_weather_daily
+                f'''
+                    INSERT INTO {WEATHER_PROCESSED_FILES} (
+                        object_key,
+                        processed_at
+                    )
+                    SELECT DISTINCT
+                        object_key,
+                        CURRENT_TIMESTAMP
+                    FROM {WEATHER_STAGING_TABLE}
                 ''',
-                '''
-                TRUNCATE TABLE dds_schema.dds_staging_weather_daily
+                f'''
+                    TRUNCATE TABLE {WEATHER_STAGING_TABLE}
                 ''',
             ),
         )
