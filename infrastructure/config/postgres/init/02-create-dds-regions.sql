@@ -1,6 +1,6 @@
 \set ON_ERROR_STOP on
 
-CREATE TABLE IF NOT EXISTS dds_schema.dds_regions (
+CREATE TABLE dds_schema.dds_regions (
     region_id SMALLINT GENERATED ALWAYS AS IDENTITY,
     region_code VARCHAR(20) NOT NULL,
     prefecture_name VARCHAR(100) NOT NULL,
