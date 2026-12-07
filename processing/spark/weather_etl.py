@@ -13,10 +13,11 @@ from pyspark.sql.types import (
     StructType,
 )
 
-
-from processing.spark.jdbc import read_jdbc, write_jdbc, truncate_postgres_table, execute_postgres_transaction
+from processing.spark.jdbc import read_jdbc, write_jdbc
 from processing.spark.config import load_spark_settings, SparkSettings
 from processing.spark.session import create_spark_session
+from storage.postgres import execute_postgres_transaction, truncate_postgres_table
+
 
 REGIONS_TABLE = "dds_schema.dds_regions"
 WEATHER_TABLE = "dds_schema.dds_weather_daily"

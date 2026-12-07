@@ -1,15 +1,11 @@
-"""Tests for shared Spark JDBC operations."""
+"""Tests for shared Spark JDBC and PostgreSQL operations."""
 
 import unittest
 from unittest.mock import MagicMock, call, patch
 
 from processing.spark.config import SparkSettings
-from processing.spark.jdbc import (
-    JDBC_DRIVER,
-    execute_postgres_transaction,
-    truncate_postgres_table,
-    write_jdbc,
-)
+from processing.spark.jdbc import JDBC_DRIVER, write_jdbc
+from storage.postgres import execute_postgres_transaction, truncate_postgres_table
 
 
 class JdbcWriterTests(unittest.TestCase):
@@ -63,7 +59,7 @@ class PostgresTransactionTests(unittest.TestCase):
             postgres_password="postgres-password",
         )
 
-    @patch("processing.spark.jdbc.psycopg.connect")
+    @patch("storage.postgres.psycopg.connect")
     def test_statements_share_one_connection_in_order(self, connect: MagicMock) -> None:
         connection = connect.return_value.__enter__.return_value
         cursor = connection.cursor.return_value.__enter__.return_value
@@ -80,7 +76,7 @@ class PostgresTransactionTests(unittest.TestCase):
         self.assertEqual(cursor.execute.call_count, 3)
         connect.return_value.__exit__.assert_called_once_with(None, None, None)
 
-    @patch("processing.spark.jdbc.psycopg.connect")
+    @patch("storage.postgres.psycopg.connect")
     def test_sql_error_propagates_and_aborts_remaining_statements(
         self, connect: MagicMock
     ) -> None:
@@ -99,7 +95,7 @@ class PostgresTransactionTests(unittest.TestCase):
         self.assertIs(exit_args[0], RuntimeError)
         self.assertIn("journal insert failed", str(exit_args[1]))
 
-    @patch("processing.spark.jdbc.psycopg.connect")
+    @patch("storage.postgres.psycopg.connect")
     def test_truncate_quotes_schema_and_table_as_identifiers(
         self, connect: MagicMock
     ) -> None:

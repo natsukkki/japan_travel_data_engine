@@ -11,15 +11,15 @@ from pyspark.sql.types import (
 
 from ingestion.batch.tourism_statistics import STATE_KEY, validate_state
 from processing.spark.config import load_spark_settings, SparkSettings
-from processing.spark.jdbc import (
-    execute_postgres_transaction,
-    read_jdbc,
-    truncate_postgres_table,
-    write_jdbc,
-)
+from processing.spark.jdbc import read_jdbc, write_jdbc
 from processing.spark.jta_excel_parser import parse_jta_workbook
 from processing.spark.session import create_spark_session
-from storage.minio import create_minio_client, load_bytes_from_minio, load_json_from_minio
+from storage.minio import (
+    create_minio_client,
+    load_bytes_from_minio,
+    load_json_from_minio,
+)
+from storage.postgres import execute_postgres_transaction, truncate_postgres_table
 
 
 REGIONS_TABLE = "dds_schema.dds_regions"
