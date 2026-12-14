@@ -1,162 +1,365 @@
 # Japan Travel Data Engine
 
-Портфолио-проект по Data Engineering: собираю данные о погоде, туризме, ценах и сакуре в Японии, чтобы в будущем отвечать на вопрос «когда и куда лучше ехать?». Развиваю проект поэтапно: сначала исторические данные, затем текущие предложения и рекомендации.
+**Хранилище данных для сравнения сезонов в восьми префектурах Японии.**
 
-## Целевая архитектура
+Когда лучше ехать в Киото — в апреле или ноябре? В [примере SQL](#киото-в-апреле-и-ноябре) сравниваем среднюю температуру и число дней с осадками в городе, а по количеству ночёвок оцениваем туристический спрос во всей префектуре.
 
-Цель — система анализа и рекомендаций для поездок по Японии: «когда и куда лучше ехать?» и, после подключения текущих предложений, «пора ли ехать прямо сейчас?». Архитектура сочетает объектное хранилище сырых batch-файлов MinIO, планируемый брокер событий Kafka и PostgreSQL для очищенных данных и витрин.
+Пакетный ETL на Python и PySpark сохраняет исходные файлы в MinIO, проверяет данные и связывает их по регионам. В PostgreSQL можно сопоставить погоду по дням, ночёвки по месяцам и индексы цен по годам.
 
-**Пакетный путь (batch).** Python получает историческую погоду Open-Meteo, статистику ночёвок Japan Tourism Agency, региональные индексы цен e-Stat и даты цветения сакуры JMA. Исходные JSON, CSV и Excel сохраняются в MinIO. PySpark очищает данные и загружает каждый источник в отдельные таблицы `dds_schema`: погода по дням, туризм по месяцам, цены и сакура по годам. Общим справочником служат восемь выбранных регионов. Здесь DDS означает слой очищенных подробных данных.
+**В работе** — перенос дат цветения сакуры из MinIO в PostgreSQL. Следующий этап — сезонный рейтинг в dbt.
 
-**Аналитика batch в dbt.** dbt будет преобразовывать очищенные данные внутри PostgreSQL в `marts_schema`, отделяя бизнес-расчёты от очистки raw. Принят вариант A: сначала собрать показатели и рассчитать оценку каждого конкретного месяца на зерне «регион + год + месяц», затем усреднить оценки одинаковых месяцев разных лет и ранжировать месяцы внутри региона. Сезонный рейтинг имеет зерно «регион + номер месяца», без года; описательный профиль сезона используется для пояснений. Запланированы подробная витрина `mart_monthly_index`, сезонная витрина и рекомендации по регионам. Текущие витрины будут полностью пересчитываться после обновления DDS, а история опубликованных рейтингов — сохраняться отдельно. [Решение о расчёте сезонного рейтинга](../docs/seasonal-rating-design.md) описывает зерно, снимки и вопросы, которые ещё нужно согласовать, включая формулы, веса и пропуски. Небольшой справочник пиковых периодов New Year, Golden Week и Obon планируется хранить как dbt seed — версионируемый CSV для календарных пометок.
+[Источники](#источники-и-модель-данных) · [Архитектура](#архитектура) · [Инженерные решения](#ключевые-инженерные-решения) · [Запуск](#локальный-запуск) · [Тесты](#тесты-и-границы-проверки) · [Планы](#дальнейшее-развитие)
 
-**Потоковый путь (stream).** По плану отдельные Python producers будут получать цены авиабилетов из Amadeus, горящие туры из Level.travel и курсы валют из CBR. Они отправят события в Kafka-топики `flight_prices`, `hot_tours` и `currency_rates`. Spark Structured Streaming обработает сообщения и сохранит очищенные потоковые данные в отдельные таблицы `dds_schema`. dbt построит на их основе витрины `mart_hot_offers` и `mart_current_prices`.
+## Проект в цифрах
 
-**Объединение и интерфейс.** Batch- и stream-данные останутся раздельными в DDS и соединятся на уровне витрин через dbt-модель `mart_smart_recommendations`: исторический индекс сезона будет сопоставляться с текущими ценами и курсами. Streamlit покажет карту Японии, динамику индекса, горящие предложения и рекомендации. Airflow будет управлять конечными batch-заданиями загрузки, Spark ETL и dbt; длительно работающий Spark Structured Streaming планируется запускать отдельно.
-
-
-## Что готово сейчас
-
-- Написаны batch-загрузчики четырёх источников: Open-Meteo, статистики туризма, индекса цен по регионам и данных о сакуре. Они сохраняют исходные файлы в MinIO.
-- Погодный загрузчик ведёт прогресс по каждому региону в JSON-state и при повторе перезаписывает файл с той же начальной датой диапазона.
-- Подготовлены PostgreSQL-таблицы для регионов, ежедневной погоды, месячной статистики туризма и годовых индексов цен. У каждого из трёх пайплайнов есть staging и журнал обработанных файлов.
-- Реализован Spark-загрузчик справочника регионов. Код погодного ETL выбирает необработанные raw-файлы, проверяет наблюдения и переносит их в DDS через staging; этот этап покрыт тестами, но сквозной запуск с PostgreSQL ещё не проверен.
-- Реализован туристический ETL: читает актуальные публикации из MinIO state, разбирает JTA Excel, отбирает восемь регионов и загружает месячные показатели в DDS с приоритетом финальных публикаций. Для каждой публикации сохраняет последнюю успешно обработанную версию файла.
-- Туристический ETL проверен на 10 реальных JTA Excel: 256 строк прошли через настоящий Spark JDBC во временную PostgreSQL 18. Чтение объектов выполнялось через локальный HTTP-сервер, имитирующий ответы S3. Проверены повторный запуск и смена версий A → B → A; полный запуск Docker Compose с настоящим MinIO и PostgreSQL 16 пока не проверен.
-- ETL индекса цен читает актуальные годовые версии e-Stat из MinIO и записывает 12 индексов на регион и год. На тестовых XLS за два года проверены загрузка 16 строк через Spark JDBC во временную PostgreSQL 18, повтор без изменений, возврат версии A → B → A и восстановление после сбоя записи в журнал. MinIO в этой проверке имитировался.
-- Spark пока запускается локально через `local[2]`. Развёртывание кластера отложено до завершения текущего проекта.
-- Этапы запускаются вручную. dbt, Kafka, потоковая обработка, Airflow и Streamlit пока не реализованы. Для Airflow, Kafka producer и Streamlit есть только Dockerfile-заготовки.
-
-## Структура
-
-| Путь | Назначение |
+| Показатель | Масштаб |
 |---|---|
-| `ingestion/batch/` | Загрузка погоды, статистики туризма, индекса цен и данных о сакуре в MinIO |
-| `storage/` | Общие операции с MinIO для ingestion и processing |
-| `processing/spark/load_regions.py` | Загрузка справочника регионов в PostgreSQL |
-| `processing/spark/weather_etl.py` | Выбор новых погодных файлов, проверка данных и загрузка через staging в DDS |
-| `processing/spark/tourism_etl.py` | Обработка актуальных версий JTA-публикаций и загрузка месячной статистики в DDS |
-| `processing/spark/jta_excel_parser.py` | Проверка JTA Excel, отбор восьми префектур и сопоставление с кодами регионов |
-| `processing/spark/region_price_etl.py` | Обработка актуальных XLS e-Stat и загрузка годовых индексов по регионам в DDS |
-| `processing/spark/region_price_excel_parser.py` | Чтение годового XLS e-Stat и проверка 12 индексов цен по префектурам |
-| `infrastructure/docker/` | Docker Compose и образы сервисов |
-| `infrastructure/config/postgres/init/` | Схемы и таблицы PostgreSQL |
-| `tests/` | Тесты ingestion, Spark и JDBC |
+| Источники | 4 загрузчика в MinIO, 3 готовых ETL-процесса до PostgreSQL |
+| География | Парсеры JTA и e-Stat проверяют все 47 префектур и отбирают 8 из [справочника](ingestion/batch/config/regions.json) |
+| Начало истории | Погода с 1 января 2024 года, публикации JTA и e-Stat с 2024 года |
+| Погода | 5 показателей в день. Полный 2024 год — 8 × 366 = 2 928 строк |
+| Туризм | 8 строк за месяц, 96 за полный год после отбора регионов |
+| Цены | 12 индексов на префектуру за год |
+| Проверка ETL | 10 реальных файлов JTA, 256 входных строк через Spark JDBC |
 
-В погодном ETL Spark сравнивает ключи raw-файлов с таблицей `dds_schema.dds_weather_processed_files` и выбирает только новые. Данные из staging переносятся в `dds_schema.dds_weather_daily` в одной транзакции с записью ключей в журнал.
+В выборку входят Токио, Киото, Осака, Хоккайдо, Окинава, Хиросима, Нара и Фукуока. Погоду каждого региона представляет одна точка. Для Хоккайдо это Саппоро, для Окинавы — Наха.
 
-Сейчас каждый пайплайн рассчитан на один запуск за раз: ingestion должен успешно завершиться перед ETL, а два запуска одного ETL не должны выполняться одновременно. Погодный ingestion сначала сохраняет raw-объект и только после успешной записи обновляет state. Если запись state не удалась, повтор снова запросит неподтверждённый диапазон и перезапишет объект с тем же ключом. Уже обработанный погодный ключ raw-файла повторно не читается: если заменить содержимое такого объекта, нужна отдельная процедура исправления данных.
+## Источники и модель данных
 
-Spark записывает погодные строки в staging до транзакции переноса в DDS. После сбоя staging может содержать незавершённые данные; следующий одиночный запуск очищает его и повторяет запись. Перенос строк в DDS и регистрация обработанных ключей выполняются в одной транзакции PostgreSQL.
+Общий ключ — `region_id` из таблицы `dds_schema.dds_regions`. В слое очищенных данных (DDS) каждый источник сохраняет свою детализацию.
 
-Туристический ingestion сохраняет Excel по ключам с SHA-256 содержимого и обновляет `state/tourism_statistics.json`. Логический ключ определяет публикацию, например `final:2025` или `second_preliminary:2026-08`; `object_key` определяет конкретную версию её файла. ETL читает только файлы, указанные в state, и пропускает ключи, уже сохранённые как последние обработанные версии.
+| Источник и формат | Что можно узнать | Одна строка | Таблица в `dds_schema` |
+|---|---|---|---|
+| [Open-Meteo](ingestion/batch/openmeteo_weather.py) · JSON | Температура, осадки, влажность, ветер, длительность солнечного сияния | Регион × день | [`dds_weather_daily`](processing/spark/weather_etl.py) |
+| [Japan Tourism Agency](ingestion/batch/tourism_statistics.py) · XLSX | Всего ночёвок, в том числе у иностранных гостей | Регион × год × месяц | [`dds_tourism_monthly`](processing/spark/tourism_etl.py) |
+| [e-Stat](ingestion/batch/region_price_index.py) · XLS | Уровень цен на питание, транспорт и другие категории относительно среднего по стране | Регион × год | [`dds_region_price_yearly`](processing/spark/region_price_etl.py) |
+| [Japan Meteorological Agency](ingestion/batch/jma_sakura.py) · CSV | Даты начала и полного цветения сакуры | Станция, сезоны в столбцах | Два CSV в MinIO |
 
-Парсер проверяет все 47 префектур каждого месячного листа и возвращает восемь из `ingestion/batch/config/regions.json`: 8 строк для месячной публикации и 96 для годовой. Excel разбирается в памяти Python-драйвера; Spark создаёт DataFrame и присоединяет `region_id` из PostgreSQL. Это допустимо для текущего небольшого объёма данных.
+**Как читать показатели.** Если один гость провёл в гостинице три ночи, в статистику попадут три ночёвки. Для e-Stat средний уровень цен по Японии за тот же год равен 100. Например, индекс питания 105 означает, что цены на 5% выше среднего по стране. Годовой индекс не позволяет сравнить стоимость поездки в разные месяцы одного года.
 
-Зерно `dds_schema.dds_tourism_monthly` — `(region_id, year, month)`. При совпадении периода `final` имеет приоритет над `second_preliminary`; публикация того же типа обновляет показатели, если они изменились. Новая месячная версия не заменяет уже загруженные финальные показатели.
+## Архитектура
 
-`dds_schema.dds_tourism_processed_files` хранит одну строку на `logical_key`: последнюю успешно обработанную версию `object_key` и время её обработки. При смене версии запись обновляется, поэтому ETL поддерживает возврат A → B → A. Это учёт обработанных публикаций, а не полная история версий и не указатель на источник текущих показателей DDS: месячный файл регистрируется даже тогда, когда его показатели уступили финальным по приоритету.
-
-Перед записью туристический ETL очищает staging, загружает строки и сверяет их количество. Перенос показателей в DDS, обновление обработанных публикаций и очистка staging выполняются одной транзакцией; JDBC-запись staging происходит до неё. Результат содержит `processed_files` — число обработанных файлов и `tourism_rows` — число входных строк staging до выбора приоритетной публикации, а не число изменённых строк DDS. Если новых версий нет, оба значения равны нулю.
-
-Ingestion индекса цен ведёт список актуальных XLS по годам в `state/regional_price_index.json`. ETL пропускает версии, уже записанные в журнале `dds_schema.dds_region_price_processed_files`. В журнале одна строка на `year` с последним применённым `object_key` и `processed_at`. Если приходит новый файл с теми же индексами, обновляется только журнал.
-
-Зерно `dds_schema.dds_region_price_yearly` — `(region_id, year)`. После JDBC-записи в `dds_schema.dds_staging_region_price_yearly` ETL сверяет число строк. Обновление DDS и журнала, а также очистка staging выполняются одной транзакцией PostgreSQL. `region_price_rows` показывает количество строк партии перед переносом в DDS, включая строки, чьи индексы совпали с уже загруженными.
-
-## Идея дальнейшего развития
-
-После завершения исходной архитектуры MinIO raw + PostgreSQL DDS и витрины можно исследовать переход к lakehouse на Apache Iceberg с публикацией готовых витрин в PostgreSQL. [Заметка о развитии проекта](../docs/lakehouse-development-idea.md) описывает изменения, порядок пилотного внедрения и проверки. Это отдельный будущий этап; текущий план реализации сохраняется.
-
-## Запуск
-
-Команды выполняются из корня репозитория. Нужны Docker Desktop, Python и доступ к Open-Meteo и сайту Japan Tourism Agency. Примеры команд используют PowerShell; в macOS/Linux создайте окружение командой `python3 -m venv .venv` и используйте `.venv/bin/python` вместо пути к интерпретатору Windows.
-
-1. Скопируйте `infrastructure/env/.env.example` в `infrastructure/env/.env`. Задайте свои `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`, `POSTGRES_USER` и `POSTGRES_PASSWORD`. Файл `.env` не добавляйте в Git.
-2. Установите зависимости для локального ingestion:
-
-   ```powershell
-   py -m venv .venv
-   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-   ```
-
-3. Соберите и запустите сервисы:
-
-   ```powershell
-   docker compose --env-file infrastructure/env/.env -f infrastructure/docker/docker-compose.yml up -d --build
-   ```
-
-   Compose собирает MinIO и клиент `mc` из закреплённых тегов официальных GitHub-репозиториев, затем создаёт raw-бакет и поднимает PostgreSQL и Spark. Для первой сборки нужен доступ к GitHub и Go-модулям. SQL-скрипты из `infrastructure/config/postgres/init/` выполняются **только при первом создании** PostgreSQL volume. На существующем volume проверьте состав схемы `dds_schema` перед запуском ETL.
-
-   ```powershell
-   docker compose --env-file infrastructure/env/.env -f infrastructure/docker/docker-compose.yml exec -T postgres sh -lc 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "\dt dds_schema.*"'
-   ```
-
-   Погодному ETL нужны `dds_weather_daily`, `dds_weather_processed_files` и `dds_staging_weather_daily`. Если этих таблиц ещё нет, примените `03-create-weather-tables.sql` целиком. Эта же команда подходит, если есть только `dds_weather_daily`, поскольку скрипт создаёт её с `IF NOT EXISTS`.
-
-   ```powershell
-   docker compose --env-file infrastructure/env/.env -f infrastructure/docker/docker-compose.yml exec -T postgres sh -lc 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f /docker-entrypoint-initdb.d/03-create-weather-tables.sql'
-   ```
-
-   Туристическому ETL нужны `dds_tourism_monthly`, `dds_tourism_processed_files` и `dds_staging_tourism_monthly`. Если этих таблиц ещё нет, примените `04-create-tourism-tables.sql` целиком.
-
-   ```powershell
-   docker compose --env-file infrastructure/env/.env -f infrastructure/docker/docker-compose.yml exec -T postgres sh -lc 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f /docker-entrypoint-initdb.d/04-create-tourism-tables.sql'
-   ```
-
-   Если часть таблиц уже есть, создайте недостающие адресно на существующем volume.
-
-   Если туристические таблицы уже созданы по предыдущей версии схемы, повторный `CREATE TABLE` их не обновит. Нужна отдельная миграция: `logical_key` в staging и первичный ключ по `logical_key` в таблице обработанных публикаций с сохранением последней обработанной версии каждой публикации. Готового скрипта такой миграции пока нет.
-
-   Если таблиц индекса цен ещё нет на существующем volume, примените `05-create-region-price-tables.sql` после создания `dds_regions`.
-
-   ```powershell
-   docker compose --env-file infrastructure/env/.env -f infrastructure/docker/docker-compose.yml exec -T postgres sh -lc 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f /docker-entrypoint-initdb.d/05-create-region-price-tables.sql'
-   ```
-
-4. Загрузите погоду в MinIO и справочник регионов в PostgreSQL:
-
-   ```powershell
-   .\.venv\Scripts\python.exe -m ingestion.batch.openmeteo_weather
-   docker compose --env-file infrastructure/env/.env -f infrastructure/docker/docker-compose.yml exec -T spark spark-submit --master 'local[2]' /opt/project/processing/spark/load_regions.py
-   ```
-
-5. После **успешного** ingestion запустите погодный ETL:
-
-   ```powershell
-   docker compose --env-file infrastructure/env/.env -f infrastructure/docker/docker-compose.yml exec -T spark spark-submit --master 'local[2]' /opt/project/processing/spark/weather_etl.py
-   ```
-
-6. Для статистики туризма выполните ingestion, а после его **успешного** завершения — туристический ETL. Справочник регионов должен быть уже загружен:
-
-   ```powershell
-   .\.venv\Scripts\python.exe -m ingestion.batch.tourism_statistics
-   docker compose --env-file infrastructure/env/.env -f infrastructure/docker/docker-compose.yml exec -T spark spark-submit --master 'local[2]' /opt/project/processing/spark/tourism_etl.py
-   ```
-
-7. Для индекса цен выполните ingestion, затем запустите Spark ETL. Справочник регионов должен быть загружен, а Spark-образ собран с зависимостью `xlrd` (команда с `--build` из шага 3).
-
-   ```powershell
-   .\.venv\Scripts\python.exe -m ingestion.batch.region_price_index
-   docker compose --env-file infrastructure/env/.env -f infrastructure/docker/docker-compose.yml exec -T spark spark-submit --master 'local[2]' /opt/project/processing/spark/region_price_etl.py
-   ```
-
-Данные о сакуре загружает `ingestion.batch.jma_sakura`. Spark ETL для сакуры пока запланирован.
-
-## Тесты
-
-В Spark-контейнере установите зависимости для тестов и запустите `unittest`.
-
-```sh
-docker compose --env-file infrastructure/env/.env -f infrastructure/docker/docker-compose.yml exec -T spark python3 -m pip install --user -r requirements-dev.txt
-docker compose --env-file infrastructure/env/.env -f infrastructure/docker/docker-compose.yml exec -T spark python3 -m unittest discover -s tests -v
+```mermaid
+flowchart LR
+    W["Open-Meteo"] --> P["Python"]
+    T["JTA"] --> P
+    E["e-Stat"] --> P
+    J["JMA"] --> P
+    P --> M[("MinIO<br/>Файлы и state")]
+    M -->|"3 источника"| S["PySpark"]
+    R["regions.json"] --> L["load_regions.py"]
+    subgraph DB["PostgreSQL"]
+        D[("dds_regions")]
+        B["Staging"] --> F[("Таблицы DDS")]
+        B --> H[("Журналы файлов")]
+    end
+    L --> D
+    D --> S
+    S -->|"JDBC"| B
+    classDef raw fill:#fff1f2,stroke:#be4059,color:#801e36
+    classDef db fill:#e3f5f0,stroke:#23806f,color:#104b41
+    classDef job fill:#edf2ff,stroke:#5074b9,color:#21355b
+    class M raw
+    class D,F,H db
+    class P,L,S,B job
+    style DB fill:transparent,stroke:#8795a1
 ```
 
-Для локального запуска установите зависимости ниже и Java 17+:
+В MinIO хранятся исходные файлы и небольшие JSON-файлы `state/`. Они фиксируют прогресс скачивания. В PostgreSQL отдельные журналы показывают, какие файлы ETL уже успешно применил. Если загрузка в базу прервалась, исходные файлы остаются в MinIO.
+
+| Технология | Роль в проекте |
+|---|---|
+| Python, Requests, Beautiful Soup, boto3 | Запросы к API, поиск публикаций на японских сайтах, обмен файлами с MinIO |
+| openpyxl, xlrd | Чтение XLSX и XLS в памяти Python-драйвера. В Spark передаются уже разобранные строки |
+| Apache Spark 4.0.2, PySpark | Чтение JSON через S3A, преобразование массивов в дневные наблюдения, проверки, присоединение регионов, запись через JDBC |
+| PostgreSQL 16.10, Psycopg 3 | Первичные и внешние ключи, выбор приоритетных публикаций, обновление данных и журналов в одной транзакции |
+| Docker Compose | MinIO, создание бакета, PostgreSQL и Spark в режиме `local[2]` |
+
+## Киото в апреле и ноябре
+
+В апреле и ноябре по 30 дней. Если сразу соединить месячную статистику с дневной погодой, одно значение ночёвок повторится 30 раз. Запрос сначала собирает погоду по месяцам, затем присоединяет одну строку JTA. В результат попадают только месяцы со всеми 30 наблюдениями и опубликованной статистикой.
+
+```sql
+WITH monthly_weather AS (
+    SELECT region_id,
+           EXTRACT(YEAR FROM weather_date)::int AS year,
+           EXTRACT(MONTH FROM weather_date)::int AS month,
+           ROUND(AVG(temperature_mean), 1) AS avg_temp_c,
+           COUNT(*) FILTER (WHERE precipitation_sum >= 1) AS days_with_1mm
+    FROM dds_schema.dds_weather_daily
+    WHERE EXTRACT(MONTH FROM weather_date) IN (4, 11)
+    GROUP BY 1, 2, 3
+    HAVING COUNT(*) = 30
+)
+SELECT w.year, w.month, w.avg_temp_c, w.days_with_1mm,
+       t.total_guest_nights, t.release_type
+FROM monthly_weather AS w
+JOIN dds_schema.dds_regions AS r USING (region_id)
+JOIN dds_schema.dds_tourism_monthly AS t USING (region_id, year, month)
+WHERE r.region_code = 'JP-KYOTO'
+ORDER BY w.year, w.month;
+```
+
+`days_with_1mm` считает дни с осадками от 1 мм. Поле `release_type` показывает, какие данные JTA ещё могут измениться при выходе итогового отчёта. Для сравнения Токио достаточно заменить `JP-KYOTO` на `JP-TOKYO`.
+
+## Ключевые инженерные решения
+
+### Как возобновить загрузку после сбоя
+
+[Загрузчик погоды](ingestion/batch/openmeteo_weather.py) запрашивает данные до вчерашнего дня по времени Токио и делит диапазон по границам месяцев. Прогресс ведётся отдельно для каждого региона в `state/openmeteo_weather.json`.
+
+1. Сначала загрузчик проверяет ответ Open-Meteo и сохраняет JSON в MinIO.
+2. После успешной записи подтверждает последнюю дату диапазона в `state`. При сбое на этом шаге повтор использует тот же ключ, например `weather/JP-KYOTO/2024/04/2024-04-01.json`.
+3. Spark выбирает ключи, которых ещё нет в `dds_weather_processed_files`. Повторяющиеся даты внутри региона и неизвестные регионы останавливают загрузку.
+
+**Ограничение.** Если содержимое уже обработанного погодного объекта изменилось под тем же ключом, ETL пропустит его. Для исправления таких данных нужна отдельная процедура.
+
+### Что происходит, когда JTA пересматривает отчёт
+
+Предположим, за апрель вышли предварительные данные, затем годовой отчёт и ещё одна редакция предварительного файла.
+
+| Публикация | Что останется в DDS за апрель |
+|---|---|
+| `second_preliminary:2025-04` | Предварительные показатели |
+| `final:2025` | Итоговые показатели из апрельского листа |
+| Исправленный `second_preliminary:2025-04` | Итоговые показатели сохранятся. Журнал отметит новую версию как обработанную |
+
+Если оба типа публикации попали в одну партию, `DISTINCT ON` выбирает одну строку на регион, год и месяц. При записи в DDS условие `ON CONFLICT DO UPDATE` защищает итоговые данные и позволяет обновлять показатели при исправлении отчёта того же типа.
+
+### Зачем хранить последнюю версию файла
+
+Ключ Excel-файла в MinIO содержит SHA-256 его содержимого. [Загрузчик JTA](ingestion/batch/tourism_statistics.py) хранит текущую версию каждой публикации в `state/tourism_statistics.json`, [загрузчик e-Stat](ingestion/batch/region_price_index.py) — версию за каждый год в `state/regional_price_index.json`.
+
+Если ведомство опубликовало файл **A**, заменило его на **B**, а затем вернуло **A**, старый файл снова должен попасть в обработку. Поэтому журнал в PostgreSQL хранит последнюю применённую версию по `logical_key` для JTA и по `year` для e-Stat. При возврате к **A** в журнале ещё стоит **B**, и ETL обнаруживает изменение. Если файл e-Stat изменился, а сами индексы остались прежними, обновится только журнал.
+
+### Где проходит граница транзакции
+
+Spark очищает промежуточную таблицу (staging), записывает партию через JDBC и сверяет число строк. Для погоды дополнительно проверяет набор ключей файлов. Затем [Psycopg](storage/postgres.py) выполняет **одну транзакцию** в PostgreSQL — перенос в DDS, обновление журнала и очистку staging.
+
+При ошибке записи журнала PostgreSQL откатит и изменение DDS. Запись через JDBC произошла раньше, поэтому в staging могут остаться строки. Следующий запуск заново подготовит партию. Из-за общей staging-таблицы у каждого источника одновременно допускается только один запуск его ETL.
+
+## Структура репозитория
+
+| Путь | Содержимое |
+|---|---|
+| [`ingestion/batch/`](ingestion/batch/) | Четыре загрузчика, справочник регионов и настройки источников |
+| [`processing/spark/`](processing/spark/) | Загрузка справочника, парсеры Excel, Spark ETL и JDBC |
+| [`storage/`](storage/) | Общие операции с объектами MinIO и транзакциями PostgreSQL |
+| [`infrastructure/docker/`](infrastructure/docker/) | Docker Compose и сборка образов |
+| [`infrastructure/config/postgres/init/`](infrastructure/config/postgres/init/) | Схемы, таблицы, ключи и ограничения |
+| [`tests/`](tests/) | Проверки загрузчиков, парсеров, повторных запусков и преобразований Spark |
+
+## Локальный запуск
+
+Нужны Python, Docker с Compose и доступ к источникам данных. Команды выполняются из корня репозитория. Загрузчики работают на хосте, Spark — в контейнере. Для знакомства с проектом без скачивания данных можно сразу перейти к [тестам](#тесты-и-границы-проверки).
+
+### 1. Подготовить окружение
+
+**macOS / Linux** · Bash или Zsh
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+cp -n infrastructure/env/.env.example infrastructure/env/.env
+travel_compose() {
+  docker compose --env-file infrastructure/env/.env -f infrastructure/docker/docker-compose.yml "$@"
+}
+```
+
+<details>
+<summary>Windows · PowerShell</summary>
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-.\.venv\Scripts\python.exe -m pip install -r processing/spark/requirements.txt
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+if (-not (Test-Path infrastructure/env/.env)) {
+    Copy-Item infrastructure/env/.env.example infrastructure/env/.env
+}
+function travel_compose {
+    docker compose --env-file infrastructure/env/.env -f infrastructure/docker/docker-compose.yml @args
+}
 ```
 
-Тестам с настоящими преобразованиями Spark требуется Java 17 или новее; при более старой Java они пропускаются. Обычный набор тестов не обращается к внешним источникам и не записывает данные в MinIO или PostgreSQL. Проверки туристического ETL и ETL цен во временной PostgreSQL проводились отдельно от `unittest discover`.
+</details>
+
+В созданном по [шаблону](infrastructure/env/.env.example) файле `infrastructure/env/.env` замените значения `change_me` для `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`, `POSTGRES_USER` и `POSTGRES_PASSWORD`. При изменении `POSTGRES_DB` обновите и имя базы в `POSTGRES_JDBC_URL`. Файл с паролями оставьте локально.
+
+Дальнейшие команды одинаковы для обеих платформ. Функция `travel_compose` подставляет пути к конфигурации и действует в текущем терминале.
+
+### 2. Запустить сервисы и загрузить справочник
+
+```sh
+python -m pip install -r requirements.txt
+travel_compose up -d --build
+travel_compose ps -a
+```
+
+При первой сборке MinIO и клиент `mc` собираются из исходников. Нужен доступ к GitHub и Go-модулям, а при первом старте Spark — к Maven. Дождитесь статуса `healthy` у MinIO и PostgreSQL. Контейнер `minio-init` создаёт приватный бакет `raw-batch` и завершается с кодом 0. [Консоль MinIO](http://localhost:9001) доступна на порту 9001, PostgreSQL — на `localhost:5432`.
+
+<details>
+<summary>Если том PostgreSQL уже существовал</summary>
+
+[Скрипты инициализации](infrastructure/config/postgres/init/) выполняются автоматически только при создании базы на пустом томе. Перед ETL проверьте таблицы в `psql`.
+
+```sh
+travel_compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+```
+
+```text
+\dt dds_schema.*
+\d dds_schema.dds_staging_tourism_monthly
+\d dds_schema.dds_tourism_processed_files
+```
+
+Для каждого источника нужны таблица данных, staging и журнал. Если **вся тройка** отсутствует, а `dds_regions` уже есть, выполните в `psql` только соответствующую строку.
+
+```text
+\i /docker-entrypoint-initdb.d/03-create-weather-tables.sql
+\i /docker-entrypoint-initdb.d/04-create-tourism-tables.sql
+\i /docker-entrypoint-initdb.d/05-create-region-price-tables.sql
+```
+
+Если часть таблиц уже есть, потребуется адресное обновление схемы. Для старых таблиц JTA нужны столбец `logical_key` в staging и первичный ключ по `logical_key` в журнале с сохранением последней обработанной версии публикации. Готовой миграции пока нет. Сохраните существующий том. Для выхода из `psql` введите `\q`.
+
+</details>
+
+```sh
+travel_compose exec -T spark spark-submit --master 'local[2]' processing/spark/load_regions.py
+```
+
+Ожидаемый результат на пустой базе — `{'source_regions': 8, 'inserted_regions': 8}`. При повторе с тем же справочником `inserted_regions` будет равен 0.
+
+### 3. Загрузить данные
+
+Для [примера с Киото](#киото-в-апреле-и-ноябре) достаточно погоды и туризма. Выполняйте команды по одной. Запускайте Spark только после успешного завершения соответствующего загрузчика.
+
+**Погода**
+
+```sh
+python -m ingestion.batch.openmeteo_weather
+travel_compose exec -T spark spark-submit --master 'local[2]' processing/spark/weather_etl.py
+```
+
+**Ночёвки**
+
+```sh
+python -m ingestion.batch.tourism_statistics
+travel_compose exec -T spark spark-submit --master 'local[2]' processing/spark/tourism_etl.py
+```
+
+**Индексы цен**
+
+```sh
+python -m ingestion.batch.region_price_index
+travel_compose exec -T spark spark-submit --master 'local[2]' processing/spark/region_price_etl.py
+```
+
+**Цветение сакуры** · только загрузка в MinIO
+
+```sh
+python -m ingestion.batch.jma_sakura
+```
+
+### 4. Проверить результат
+
+Откройте `psql` и выполните [запрос для Киото](#киото-в-апреле-и-ноябре). Для выхода введите `\q`.
+
+```sh
+travel_compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+```
+
+При повторном запуске ETL без новых файлов ожидается `processed_files: 0`. Счётчики `weather_rows`, `tourism_rows` и `region_price_rows` показывают размер партии в staging. Число изменённых строк в DDS может быть меньше, например если предварительная публикация уступила итоговой.
+
+## Тесты и границы проверки
+
+**138 тестов** проверяют загрузчики, разбор файлов, восстановление после сбоев и преобразования Spark. Они выполняются без обращений к внешним источникам данных и без записи в MinIO или PostgreSQL. Для полного прогона активируйте виртуальное окружение и установите Java 17 или новее. Без подходящей Java часть тестов Spark пропускается.
+
+```sh
+python -m pip install -r requirements-dev.txt -r processing/spark/requirements.txt
+python -m unittest discover -s tests -v
+```
+
+<details>
+<summary>Запуск тестов в работающем Spark-контейнере</summary>
+
+```sh
+travel_compose exec -T spark python3 -m pip install --user -r requirements-dev.txt
+travel_compose exec -T spark python3 -m unittest discover -s tests -v
+```
+
+</details>
+
+Отдельные интеграционные проверки проходили через Spark JDBC во временной PostgreSQL 18 с имитацией MinIO.
+
+| Сценарий | Данные | Что проверено |
+|---|---|---|
+| JTA | 10 реальных XLSX, 256 входных строк | Загрузка, повтор без изменений и возврат версии A → B → A |
+| e-Stat | Тестовые XLS за 2 года, 16 строк | Повтор, возврат версии, новый файл с теми же индексами, откат при сбое записи журнала и успешный повтор |
+
+Сквозной запуск погодного ETL с PostgreSQL и полный цикл через Docker Compose с настоящим MinIO и PostgreSQL 16 пока не подтверждены.
+
+### Проверка масштабируемости JDBC-чтения
+
+Для погодного ETL проведено нагрузочное тестирование чтения журнала обработанных файлов из PostgreSQL. Цель — оценить влияние размера порции данных (`fetchsize`) и параллельного чтения на время выполнения и потребление памяти.
+
+**Условия эксперимента**
+
+- 10 млн синтетических ключей файлов (340 МБ исходных данных).
+- Apache Spark 4.0.2, PostgreSQL 18.
+- Ограничение памяти JVM — 1 ГиБ.
+- Локальный режим Spark с двумя и четырьмя рабочими потоками.
+- Для успешных запусков указана медиана восьми замеров после двух прогревов.
+
+| Партиции | `fetchsize` | `local[2]` | `local[4]` |
+|---:|---:|---:|---:|
+| 1 | По умолчанию | OOM | OOM |
+| 2 | 1 000 | 1,043 с | 1,065 с |
+| 2 | 10 000 | **0,919 с** | 0,944 с |
+| 4 | 1 000 | 1,179 с | 0,861 с |
+| 4 | 10 000 | 1,068 с | **0,759 с** |
+
+При стандартных настройках JDBC чтение завершилось с `OutOfMemoryError` из-за накопления результата запроса в памяти драйвера PostgreSQL.
+
+Чтение порциями с разделением по диапазонам `id` позволило успешно обработать все 10 млн ключей при том же ограничении памяти.
+
+**Результаты эксперимента**
+
+- Увеличение `fetchsize` с 1 000 до 10 000 сократило время выполнения на 9–12%.
+- Лучшие результаты получены при совпадении числа партиций и доступных рабочих потоков.
+- В режиме `local[2]` увеличение числа партиций с двух до четырёх привело к росту времени выполнения.
+
+Замеры охватывают получение границ партиций, JDBC-чтение и проверку количества строк и контрольной суммы ключей. Остальные этапы ETL в эксперимент не входят.
+
+## Дальнейшее развитие
+
+1. **Сакура и сквозная проверка.** Завершить загрузку дат начала и полного цветения в DDS и проверить весь пакетный цикл в Docker Compose.
+2. **Сезонный рейтинг в dbt.** В PostgreSQL уже создана схема `mart_schema`. Будущая витрина `mart_monthly_index` рассчитает оценку каждого месяца конкретного года. Например, для Киото сначала появятся оценки за апрель 2024 и апрель 2025 года, затем их среднее даст оценку апреля. Так получится рейтинг из 12 месяцев с объяснением, какие показатели повлияли на результат. Формулы, веса и правила обработки пропусков ещё предстоит выбрать.
+3. **Airflow.** Автоматизировать последовательность загрузок, Spark ETL и пересчёта витрин. Пока все этапы запускаются вручную.
+4. **Текущие предложения.** Передавать цены авиабилетов, туры и курсы валют через Kafka и Spark Structured Streaming. Сопоставлять их с историческим рейтингом в витринах и показывать рекомендации в Streamlit.
+
+<details>
+<summary>Целевая архитектура после подключения текущих предложений</summary>
+
+```mermaid
+flowchart TD
+    A["Исторические данные в MinIO"] --> B["Пакетный Spark ETL"]
+    B --> C[("PostgreSQL · история")]
+    C --> D["dbt · сезонный рейтинг"]
+    E["Amadeus · Level.travel · ЦБ РФ"] --> K["Kafka"]
+    K --> S["Spark Structured Streaming"]
+    S --> F[("PostgreSQL · текущие данные")]
+    F --> G["dbt · цены и предложения"]
+    D --> R["mart_smart_recommendations"]
+    G --> R
+    R --> U["Streamlit"]
+    classDef db fill:#e3f5f0,stroke:#23806f,color:#104b41
+    classDef sources fill:#fff1f2,stroke:#be4059,color:#801e36
+    classDef job fill:#edf2ff,stroke:#5074b9,color:#21355b
+    class C,F,U db
+    class A,E sources
+    class B,D,K,S,G,R job
+```
+
+Планируется хранить историю опубликованных рейтингов отдельно от пересчитываемых витрин. Для календарных пометок о новогодних праздниках, Golden Week и Обоне подойдёт версионируемый CSV в dbt. После завершения основной архитектуры можно отдельно оценить переход на Apache Iceberg.
+
+</details>

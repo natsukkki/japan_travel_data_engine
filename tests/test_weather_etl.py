@@ -56,11 +56,11 @@ def weather_json(dates: list[str], **overrides: object) -> dict:
 class WeatherWorkflowTests(unittest.TestCase):
     @patch.object(weather, "read_raw_weather")
     @patch.object(weather, "find_unprocessed_weather_keys", return_value=[])
-    @patch.object(weather, "read_jdbc")
-    @patch.object(weather, "read_raw_weather_keys")
+    @patch.object(weather, "read_processed_weather_keys_from_postgres")
+    @patch.object(weather, "read_weather_keys_from_minio")
     @patch.object(weather, "create_spark_session")
     def test_second_run_with_all_keys_logged_skips_every_write(
-        self, create_session, read_keys, read_jdbc, find_keys, read_raw
+        self, create_session, read_keys, read_processed_keys, find_keys, read_raw
     ) -> None:
         settings = make_settings()
         with patch.object(weather, "truncate_postgres_table") as truncate, \
@@ -72,14 +72,13 @@ class WeatherWorkflowTests(unittest.TestCase):
         read_keys.assert_called_once_with(
             spark=create_session.return_value, bucket=settings.raw_bucket
         )
-        read_jdbc.assert_called_once_with(
+        read_processed_keys.assert_called_once_with(
             spark=create_session.return_value,
             settings=settings,
-            dbtable=weather.WEATHER_PROCESSED_FILES,
         )
         find_keys.assert_called_once_with(
             minio_keys_df=read_keys.return_value,
-            processed_files_df=read_jdbc.return_value.select.return_value,
+            processed_files_df=read_processed_keys.return_value,
         )
         read_raw.assert_not_called()
         truncate.assert_not_called()
@@ -88,11 +87,11 @@ class WeatherWorkflowTests(unittest.TestCase):
         create_session.return_value.stop.assert_called_once_with()
 
     @patch.object(weather, "find_unprocessed_weather_keys")
-    @patch.object(weather, "read_jdbc")
-    @patch.object(weather, "read_raw_weather_keys")
+    @patch.object(weather, "read_processed_weather_keys_from_postgres")
+    @patch.object(weather, "read_weather_keys_from_minio")
     @patch.object(weather, "create_spark_session")
     def test_failed_validation_does_not_touch_staging_or_journal(
-        self, create_session, read_keys, read_jdbc, find_keys
+        self, create_session, read_keys, read_processed_keys, find_keys
     ) -> None:
         find_keys.return_value = ["weather/JP-TOKYO/2024/01/2024-01-01.json"]
         with patch.object(weather, "read_raw_weather") as read_raw, \
@@ -118,7 +117,8 @@ class WeatherWorkflowTests(unittest.TestCase):
         events = []
         joined = MagicMock()
         joined.count.return_value = 3
-        with patch.object(weather, "read_raw_weather_keys"), \
+        with patch.object(weather, "read_weather_keys_from_minio"), \
+             patch.object(weather, "read_processed_weather_keys_from_postgres"), \
              patch.object(weather, "read_jdbc"), \
              patch.object(weather, "find_unprocessed_weather_keys", return_value=keys), \
              patch.object(weather, "read_raw_weather"), \
@@ -154,7 +154,8 @@ class WeatherWorkflowTests(unittest.TestCase):
     ) -> None:
         joined = MagicMock()
         joined.count.return_value = 2
-        with patch.object(weather, "read_raw_weather_keys"), \
+        with patch.object(weather, "read_weather_keys_from_minio"), \
+             patch.object(weather, "read_processed_weather_keys_from_postgres"), \
              patch.object(weather, "read_jdbc"), \
              patch.object(weather, "find_unprocessed_weather_keys", return_value=["weather/JP-TOKYO/2024/01/2024-01-01.json"]), \
              patch.object(weather, "read_raw_weather"), \
@@ -259,7 +260,7 @@ class WeatherSparkDataTests(unittest.TestCase):
         reader.option.return_value = reader
         reader.load.return_value = paths
 
-        actual = weather.read_raw_weather_keys(spark, "raw-batch")
+        actual = weather.read_weather_keys_from_minio(spark, "raw-batch")
 
         self.assertEqual({row["object_key"] for row in actual.collect()}, set(keys))
         spark.read.format.assert_called_once_with("binaryFile")

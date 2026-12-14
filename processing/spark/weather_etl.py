@@ -13,7 +13,7 @@ from pyspark.sql.types import (
     StructType,
 )
 
-from processing.spark.jdbc import read_jdbc, write_jdbc
+from processing.spark.jdbc import read_jdbc, read_jdbc_id_bounds, write_jdbc
 from processing.spark.config import load_spark_settings, SparkSettings
 from processing.spark.session import create_spark_session
 from storage.postgres import execute_postgres_transaction, truncate_postgres_table
@@ -42,7 +42,7 @@ METRIC_COLUMNS = (
 )
 
 
-def read_raw_weather_keys(
+def read_weather_keys_from_minio(
     spark: SparkSession,
     bucket: str
 ) -> DataFrame:
@@ -62,6 +62,46 @@ def read_raw_weather_keys(
             ).alias("object_key")
         )
     )
+
+
+def read_processed_weather_keys_from_postgres(
+    spark: SparkSession,
+    settings: SparkSettings,
+) -> DataFrame:
+    """Read processed weather keys, partitioning by ID when bounds are available."""
+
+    bounds = read_jdbc_id_bounds(
+        spark=spark,
+        settings=settings,
+        dbtable=f"""
+            (
+                SELECT
+                    MIN(id) AS min,
+                    MAX(id) AS max
+                FROM {WEATHER_PROCESSED_FILES}
+            ) AS bounds
+        """,
+    )
+
+    if bounds["min"] is None:
+        processed_keys_df = read_jdbc(
+            spark=spark,
+            settings=settings,
+            dbtable=WEATHER_PROCESSED_FILES,
+        ).select("object_key")
+    else:
+        processed_keys_df = read_jdbc(
+            spark=spark,
+            settings=settings,
+            dbtable=WEATHER_PROCESSED_FILES,
+            fetchsize=1000,
+            partitionColumn="id",
+            lowerBound=bounds["min"],
+            upperBound=bounds["max"],
+            numPartitions=2,
+        ).select("object_key")
+
+    return processed_keys_df
 
 
 def get_raw_weather_schema() -> StructType:
@@ -431,16 +471,15 @@ def run_weather_etl(
     spark.sparkContext.setLogLevel("WARN")
 
     try:
-        minio_keys_df = read_raw_weather_keys(
+        minio_keys_df = read_weather_keys_from_minio(
             spark=spark,
             bucket=runtime_settings.raw_bucket,
         )
 
-        processed_keys_df = read_jdbc(
+        processed_keys_df = read_processed_weather_keys_from_postgres(
             spark=spark,
-            settings=runtime_settings, 
-            dbtable=WEATHER_PROCESSED_FILES,
-        ).select("object_key")
+            settings=runtime_settings,
+        )
 
         new_object_keys = find_unprocessed_weather_keys(
             minio_keys_df=minio_keys_df,
@@ -474,7 +513,7 @@ def run_weather_etl(
         regions_df = read_jdbc(
             spark=spark,
             settings=runtime_settings,
-            dbtable=REGIONS_TABLE
+            dbtable=REGIONS_TABLE,
         )
 
         joined_df = attach_region_ids(

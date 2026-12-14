@@ -42,10 +42,13 @@ COMMENT ON COLUMN dds_schema.dds_weather_daily.sunshine_duration_seconds IS
     'Фактическая продолжительность солнечного сияния за сутки в секундах';
 
 CREATE TABLE dds_schema.dds_weather_processed_files (
+    id BIGINT GENERATED ALWAYS AS IDENTITY,
     object_key VARCHAR(100) NOT NULL,
     processed_at TIMESTAMP NOT NULL,
 
-    CONSTRAINT pk_weather_processed_files PRIMARY KEY (object_key)
+    CONSTRAINT pk_weather_processed_files PRIMARY KEY (object_key),
+
+    CONSTRAINT uk_weather_processed_files_id UNIQUE (id)
 );
 
 COMMENT ON TABLE dds_schema.dds_weather_processed_files IS

@@ -13,6 +13,7 @@ class PostgresSmokeTests(unittest.TestCase):
         reader = spark.read.format.return_value
         expected_df = reader.option.return_value.load.return_value
         reader.option.return_value = reader
+        reader.options.return_value = reader
         reader.load.return_value = expected_df
         settings = SparkSettings(
             minio_endpoint="http://minio:9000",
